@@ -168,6 +168,9 @@ extern "system" {
 struct Conn {
     key: String,
     remote: String,
+    // Peer endpoint (host:port) seen from this machine's side, port-agnostic:
+    // lets a raw socket and its loopback relay resolve to the same endpoint.
+    endpoint: String,
     proc_name: String,
     pid: u32,
 }
@@ -287,19 +290,26 @@ fn ssh_connections() -> Vec<Conn> {
             if off + 24 > buf.len() { break; }
             let state = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
             if state != TCP_STATE_ESTABLISHED { continue; }
+            let laddr = &buf[off + 4..off + 8];
             let lport = u16::from_be_bytes(buf[off + 8..off + 10].try_into().unwrap());
+            let raddr = &buf[off + 12..off + 16];
             let rport = u16::from_be_bytes(buf[off + 16..off + 18].try_into().unwrap());
-            let a = &buf[off + 12..off + 16]; // remote addr, network byte order
             let pid = u32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
-            let remote = format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
             let name = procs.get(&pid).cloned().unwrap_or_default();
-            if name == "sshd" || lport == 22 || rport == 22 {
-                let name = if name.is_empty() { if lport == 22 { "sshd".to_string() } else { "unknown (protected)".to_string() } } else { name };
-                out.push(Conn {
-                    key: format!("{}:{} pid={}", remote, rport, pid),
-                    remote, proc_name: name, pid,
-                });
-            }
+            let fmt_ip = |a: &[u8]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+            let remote = fmt_ip(raddr);
+            let local = fmt_ip(laddr);
+            // Peer = whichever side is NOT the local sshd port; port-agnostic so
+            // the raw socket and its loopback relay share one endpoint key.
+            // If neither side is port 22, skip (otherwise any unrelated busy
+            // session on a machine running sshd would be reported).
+            if lport != 22 && rport != 22 { continue; }
+            let endpoint = if lport == 22 { format!("{}:{}", remote, rport) } else { format!("{}:{}", local, lport) };
+            let name = if name.is_empty() { if lport == 22 { "sshd".to_string() } else { "unknown (protected)".to_string() } } else { name };
+            out.push(Conn {
+                key: format!("{} pid={}", endpoint, pid),
+                remote, proc_name: name, pid, endpoint,
+            });
         }
     }
 
@@ -312,27 +322,29 @@ fn ssh_connections() -> Vec<Conn> {
             if off + 56 > buf.len() { break; }
             let state = u32::from_ne_bytes(buf[off + 48..off + 52].try_into().unwrap());
             if state != TCP_STATE_ESTABLISHED { continue; }
+            let la = &buf[off..off + 16];
             let lport = u16::from_be_bytes(buf[off + 20..off + 22].try_into().unwrap());
+            let ra = &buf[off + 24..off + 40];
             let rport = u16::from_be_bytes(buf[off + 44..off + 46].try_into().unwrap());
             let pid = u32::from_ne_bytes(buf[off + 52..off + 56].try_into().unwrap());
-            let ra = &buf[off + 24..off + 40];
-            // Show first and last 4 bytes as a compact form
-            let remote = format!(
-                "{:02x}{:02x}{:02x}{:02x}..{:02x}{:02x}{:02x}{:02x}",
-                ra[0], ra[1], ra[2], ra[3], ra[12], ra[13], ra[14], ra[15]
-            );
             let name = procs.get(&pid).cloned().unwrap_or_default();
-            if name == "sshd" || lport == 22 || rport == 22 {
-                out.push(Conn {
-                    key: format!("{}:{} pid={}", remote, rport, pid),
-                    remote, proc_name: name, pid,
-                });
-            }
+            let fmt_ip = |a: &[u8]| format!("{:02x}{:02x}{:02x}{:02x}..{:02x}{:02x}{:02x}{:02x}", a[0], a[1], a[2], a[3], a[12], a[13], a[14], a[15]);
+            let remote = fmt_ip(ra);
+            let local = fmt_ip(la);
+            if lport != 22 && rport != 22 { continue; }
+            let endpoint = if lport == 22 { format!("{}:{}", remote, rport) } else { format!("{}:{}", local, lport) };
+            let name = if name.is_empty() { if lport == 22 { "sshd".to_string() } else { "unknown (protected)".to_string() } } else { name };
+            out.push(Conn {
+                key: format!("{} pid={}", endpoint, pid),
+                remote: remote.clone(), proc_name: name, pid, endpoint,
+            });
         }
     }
 
+    // One entry per peer endpoint, so a single alarm fires per session.
+    out.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
+    out.dedup_by(|a, b| a.endpoint == b.endpoint);
     out.sort_by(|a, b| a.key.cmp(&b.key));
-    out.dedup_by(|a, b| a.key == b.key);
     out
 }
 
@@ -359,28 +371,28 @@ fn show_toast(title: &str, body: &str) {
         .show();
 }
 
-fn check_connections(known: &mut HashMap<String, String>, log_path: &std::path::Path) {
-    let current = ssh_connections();
+/// Track SSH peers by remote IP: one alert per IP appearing/disappearing,
+/// no matter how many sockets/ports that IP has open.
+fn check_connections(known: &mut std::collections::HashSet<String>, log_path: &std::path::Path) {
+    let mut current: Vec<String> = ssh_connections().into_iter().map(|c| c.remote).collect();
+    current.sort();
+    current.dedup();
 
-    for c in &current {
-        if !known.contains_key(&c.key) {
-            known.insert(c.key.clone(), c.remote.clone());
-            write_log(log_path, &format!("CONNECTED: {} (process {}, pid {})", c.remote, c.proc_name, c.pid));
-            show_toast("SSH: someone connected", &format!("Incoming SSH session from {}", c.remote));
+    for ip in &current {
+        if !known.contains(ip) {
+            known.insert(ip.clone());
+            write_log(log_path, &format!("CONNECTED: {}", ip));
+            show_toast("SSH: someone connected", &format!("Incoming SSH session from {}", ip));
             play_connected();
         }
     }
 
-    let gone: Vec<String> = known.keys()
-        .filter(|k| !current.iter().any(|c| &c.key == *k))
-        .cloned()
-        .collect();
-    for k in gone {
-        if let Some(remote) = known.remove(&k) {
-            write_log(log_path, &format!("DISCONNECTED: {}", remote));
-            show_toast("SSH: connection ended", &format!("Session from {} has disconnected", remote));
-            play_disconnected();
-        }
+    let gone: Vec<String> = known.iter().filter(|ip| !current.contains(ip)).cloned().collect();
+    for ip in gone {
+        known.remove(&ip);
+        write_log(log_path, &format!("DISCONNECTED: {}", ip));
+        show_toast("SSH: session ended", &format!("Connection with {} closed", ip));
+        play_disconnected();
     }
 }
 
@@ -460,9 +472,9 @@ fn main() {
         write_log(&log_path, "--- SshWatch starting (tray mode) ---");
 
         // Baseline existing connections without alerting
-        let mut known: HashMap<String, String> = HashMap::new();
+        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
         for c in ssh_connections() {
-            known.insert(c.key.clone(), c.remote.clone());
+            known.insert(c.remote.clone());
         }
         if !known.is_empty() {
             write_log(&log_path, &format!("Baseline: {} existing connection(s) tracked.", known.len()));
