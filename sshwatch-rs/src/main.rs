@@ -1,0 +1,494 @@
+// sshwatch - tray app that watches for SSH (sshd) connections on this PC.
+// Right-click the tray icon to exit. Logs to sshwatch.log next to the exe.
+
+#![windows_subsystem = "windows"]
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::mem;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use winapi::ctypes::c_void;
+use winapi::shared::minwindef::{UINT, WPARAM, LPARAM};
+use winapi::shared::windef::{HWND, POINT};
+use winapi::um::libloaderapi::GetModuleHandleW;
+use winapi::um::shellapi::{
+    NIM_ADD, NIM_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use winapi::um::winuser::*;
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+const WM_TRAYICON: u32 = WM_APP + 1;
+const ID_EXIT: usize = 1001;
+const ID_VOL_BASE: usize = 2000; // submenu item for volume v = ID_VOL_BASE + v/25
+static CURRENT_VOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(75);
+const VOL_MIN: usize = 25; // tray menu volume choices
+const VOL_MAX: usize = 100;
+const CLASS_NAME: &str = "SshWatchTrayWindow";
+const ICON_ID: u32 = 1; // resource id from app.ico via build.rs (winres)
+
+// --- volume-adjustable audio via winmm waveOut ---
+
+#[repr(C)]
+struct WaveFormatEx {
+    w_format_tag: u16,
+    n_channels: u16,
+    n_samples_per_sec: u32,
+    n_avg_bytes_per_sec: u32,
+    n_block_align: u16,
+    n_bits_per_sample: u16,
+    cb_size: u16,
+}
+
+#[repr(C)]
+struct WaveHdr {
+    lp_data: *mut c_void,
+    dw_buffer_length: u32,
+    dw_bytes_recorded: u32,
+    dw_user: usize,
+    dw_flags: u32,
+    dw_loops: u32,
+    lp_next: *mut WaveHdr,
+    reserved: usize,
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn waveOutOpen(lphwo: *mut isize, u_device_id: u32, pwfx: *const WaveFormatEx, callback: isize, instance: isize, flags: u32) -> u32;
+    fn waveOutClose(hwo: isize) -> u32;
+    fn waveOutPrepareHeader(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutUnprepareHeader(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutWrite(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+}
+
+// -2 = not initialized, -1 = open failed (fall back to Beep), >= 0 = device handle
+static WAVE_OUT: AtomicIsize = AtomicIsize::new(-2);
+
+fn cfg_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+        .and_then(|p| p.parent().map(|x| x.join("volume.cfg")))
+}
+
+fn load_volume_percent() -> usize {
+    cfg_path().and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, 100))
+        .unwrap_or(75)
+}
+
+fn save_volume_percent(v: usize) {
+    if let Some(p) = cfg_path() {
+        let _ = std::fs::write(p, v.to_string());
+    }
+}
+
+/// Play a sine tone at the configured volume. Falls back to Beep() if waveOut is unavailable.
+fn play_tone(freq: u32, ms: u32) {
+    let vol = CURRENT_VOL.load(Ordering::Relaxed) as f64 / 100.0;
+    let h = WAVE_OUT.load(Ordering::Relaxed);
+    if h < 0 {
+        let _ = unsafe { Beep(freq, ms) };
+        return;
+    }
+    const SR: f64 = 44100.0;
+    let n = (SR * ms as f64 / 1000.0) as usize;
+    let mut buf: Vec<i16> = vec![0; n];
+    let fade = ((SR * 0.005) as usize).min(n / 2); // 5 ms click-free ramps
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f64 / SR;
+        let env = if i < fade { i as f64 / fade as f64 }
+                  else if i > n - fade { (n - i) as f64 / fade as f64 }
+                  else { 1.0 };
+        *s = ((2.0 * std::f64::consts::PI * freq as f64 * t).sin()
+            * vol * env * i16::MAX as f64) as i16;
+    }
+    unsafe {
+        let mut hdr: WaveHdr = mem::zeroed();
+        hdr.lp_data = buf.as_mut_ptr() as *mut c_void;
+        hdr.dw_buffer_length = (buf.len() * 2) as u32;
+        if waveOutPrepareHeader(h, &mut hdr, mem::size_of::<WaveHdr>() as u32) != 0 { return; }
+        waveOutWrite(h, &mut hdr, mem::size_of::<WaveHdr>() as u32);
+        // tones are short; busy-wait for completion
+        while hdr.dw_flags & 0x1 == 0 { thread::sleep(Duration::from_millis(10)); }
+        waveOutUnprepareHeader(h, &mut hdr, mem::size_of::<WaveHdr>() as u32);
+    }
+}
+
+const POLL_SECONDS: u64 = 5;
+const TCP_STATE_ESTABLISHED: u32 = 5;
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 23;
+const TCP_TABLE_OWNER_PID_ALL: i32 = 5; // MIB_TCPROW_OWNER_PID / MIB_TCP6ROW_OWNER_PID
+
+#[repr(C)]
+struct SystemTime32 {
+    year: u16, month: u16, day_of_week: u16, day: u16,
+    hour: u16, minute: u16, second: u16, milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
+    fn GetStdHandle(n_console_handle: i32) -> isize;
+    fn GetConsoleMode(console_handle: isize, mode: *mut u32) -> i32;
+    fn SetConsoleMode(console_handle: isize, mode: u32) -> i32;
+    fn GetLocalTime(lpsystemtime: *mut SystemTime32);
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+    fn QueryFullProcessImageNameW(h_process: isize, dw_flags: u32, lp_exe_name: *mut u16, lpdw_size: *mut u32) -> i32;
+    fn CloseHandle(h: isize) -> i32;
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    fn EnumProcesses(lpid_process_array: *mut u32, cb: u32, lpcb_returned: *mut u32) -> i32;
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetExtendedTcpTable(
+        p_tcp_table: *mut u8,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: i32,
+        reserved: u32,
+    ) -> i32;
+}
+
+#[derive(Clone)]
+struct Conn {
+    key: String,
+    remote: String,
+    proc_name: String,
+    pid: u32,
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    match msg {
+        WM_TRAYICON => match lp as u32 {
+            WM_LBUTTONDBLCLK => PostQuitMessage(0),
+            WM_RBUTTONUP => {
+                let menu = CreatePopupMenu();
+                // Volume submenu
+                let sub = CreatePopupMenu();
+                let vol = CURRENT_VOL.load(Ordering::Relaxed);
+                for v in [25usize, 50, 75, 100] {
+                    let label = if v == vol { format!("{}%  (current)", v) } else { format!("{}%", v) };
+                    let w = wide(&label);
+                    AppendMenuW(sub, MF_STRING, ID_VOL_BASE + v / 25, w.as_ptr());
+                }
+                let vol_text = wide("Volume");
+                AppendMenuW(menu, 0x00000008 /*MF_POPUP*/, sub as usize, vol_text.as_ptr());
+                AppendMenuW(menu, 0x00000800 /*MF_SEPARATOR*/, 0, std::ptr::null());
+                let text = wide("Exit SshWatch");
+                AppendMenuW(menu, MF_STRING, ID_EXIT, text.as_ptr());
+                let mut pt: POINT = mem::zeroed();
+                GetCursorPos(&mut pt);
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+            }
+            _ => {}
+        },
+        WM_COMMAND => {
+            if wp == ID_EXIT {
+                PostQuitMessage(0);
+            } else if wp >= ID_VOL_BASE {
+                let v = (wp - ID_VOL_BASE) * 25;
+                CURRENT_VOL.store(v, Ordering::Relaxed);
+                save_volume_percent(v);
+                play_tone(1000, 150); // audible confirmation at the new level
+            }
+        }
+        WM_DESTROY => PostQuitMessage(0),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+fn timestamp() -> String {
+    unsafe {
+        let mut st: SystemTime32 = mem::zeroed();
+        GetLocalTime(&mut st);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.year, st.month, st.day, st.hour, st.minute, st.second
+        )
+    }
+}
+
+fn write_log(log_path: &std::path::Path, message: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "{}  {}", timestamp(), message);
+    }
+}
+
+fn process_map() -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    unsafe {
+        const MAX_PROCS: usize = 8192;
+        let mut pids = [0u32; MAX_PROCS];
+        let mut ret = 0u32;
+        if EnumProcesses(pids.as_mut_ptr(), (MAX_PROCS * 4) as u32, &mut ret) == 0 {
+            return map;
+        }
+        let count = (ret / 4).min(MAX_PROCS as u32) as usize;
+        let mut buf = [0u16; 1024];
+        for i in 0..count {
+            // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            let h = OpenProcess(0x1000, 0, pids[i]);
+            if h == 0 || h == -1 { continue; }
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                let name = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_lowercase();
+                map.insert(pids[i], name);
+            }
+            CloseHandle(h);
+        }
+    }
+    map
+}
+
+fn tcp_table(af: u32) -> Vec<u8> {
+    // Returns raw bytes: [u32 count][rows...]
+    unsafe {
+        let mut size: u32 = 0;
+        let r = GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, af, TCP_TABLE_OWNER_PID_ALL, 0);
+        if r != 122 || size == 0 { return vec![]; } // 122 = ERROR_INSUFFICIENT_BUFFER
+        let mut buf = vec![0u8; size as usize];
+        let r = GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, af, TCP_TABLE_OWNER_PID_ALL, 0);
+        if r != 0 { return vec![]; }
+        buf
+    }
+}
+
+fn ssh_connections() -> Vec<Conn> {
+    let procs = process_map();
+    let mut out = Vec::new();
+
+    // IPv4: MIB_TCPROW_OWNER_PID (stride 24): state@0 (LE u32), localaddr@4,
+    // localport@8 (BE u16), remoteaddr@12, remoteport@16 (BE u16), pid@20 (LE u32)
+    let buf = tcp_table(AF_INET);
+    if buf.len() >= 4 {
+        let count = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let off = 4 + i * 24;
+            if off + 24 > buf.len() { break; }
+            let state = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            if state != TCP_STATE_ESTABLISHED { continue; }
+            let lport = u16::from_be_bytes(buf[off + 8..off + 10].try_into().unwrap());
+            let rport = u16::from_be_bytes(buf[off + 16..off + 18].try_into().unwrap());
+            let a = &buf[off + 12..off + 16]; // remote addr, network byte order
+            let pid = u32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
+            let remote = format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+            let name = procs.get(&pid).cloned().unwrap_or_default();
+            if name == "sshd" || lport == 22 || rport == 22 {
+                let name = if name.is_empty() { if lport == 22 { "sshd".to_string() } else { "unknown (protected)".to_string() } } else { name };
+                out.push(Conn {
+                    key: format!("{}:{} pid={}", remote, rport, pid),
+                    remote, proc_name: name, pid,
+                });
+            }
+        }
+    }
+
+    // IPv6: MIB_TCP6ROW_OWNER_PID = local[16] scope(4) lport(4) remote[16] scope(4) rport(4) state(4) pid(4), stride 56
+    let buf = tcp_table(AF_INET6);
+    if buf.len() >= 4 {
+        let count = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let off = 4 + i * 56;
+            if off + 56 > buf.len() { break; }
+            let state = u32::from_ne_bytes(buf[off + 48..off + 52].try_into().unwrap());
+            if state != TCP_STATE_ESTABLISHED { continue; }
+            let lport = u16::from_be_bytes(buf[off + 20..off + 22].try_into().unwrap());
+            let rport = u16::from_be_bytes(buf[off + 44..off + 46].try_into().unwrap());
+            let pid = u32::from_ne_bytes(buf[off + 52..off + 56].try_into().unwrap());
+            let ra = &buf[off + 24..off + 40];
+            // Show first and last 4 bytes as a compact form
+            let remote = format!(
+                "{:02x}{:02x}{:02x}{:02x}..{:02x}{:02x}{:02x}{:02x}",
+                ra[0], ra[1], ra[2], ra[3], ra[12], ra[13], ra[14], ra[15]
+            );
+            let name = procs.get(&pid).cloned().unwrap_or_default();
+            if name == "sshd" || lport == 22 || rport == 22 {
+                out.push(Conn {
+                    key: format!("{}:{} pid={}", remote, rport, pid),
+                    remote, proc_name: name, pid,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.dedup_by(|a, b| a.key == b.key);
+    out
+}
+
+fn play_connected() {
+    for tone in [500u32, 700, 900, 1100, 1300, 1500, 1700, 1900] {
+        play_tone(tone, 140);
+        thread::sleep(Duration::from_millis(30));
+    }
+    play_tone(2000, 400);
+}
+
+fn play_disconnected() {
+    for tone in [1700u32, 1400, 1100, 850, 650, 500, 400] {
+        play_tone(tone, 160);
+        thread::sleep(Duration::from_millis(40));
+    }
+    play_tone(300, 500);
+}
+
+fn show_toast(title: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .summary(title)
+        .body(body)
+        .show();
+}
+
+fn check_connections(known: &mut HashMap<String, String>, log_path: &std::path::Path) {
+    let current = ssh_connections();
+
+    for c in &current {
+        if !known.contains_key(&c.key) {
+            known.insert(c.key.clone(), c.remote.clone());
+            write_log(log_path, &format!("CONNECTED: {} (process {}, pid {})", c.remote, c.proc_name, c.pid));
+            show_toast("SSH: someone connected", &format!("Incoming SSH session from {}", c.remote));
+            play_connected();
+        }
+    }
+
+    let gone: Vec<String> = known.keys()
+        .filter(|k| !current.iter().any(|c| &c.key == *k))
+        .cloned()
+        .collect();
+    for k in gone {
+        if let Some(remote) = known.remove(&k) {
+            write_log(log_path, &format!("DISCONNECTED: {}", remote));
+            show_toast("SSH: connection ended", &format!("Session from {} has disconnected", remote));
+            play_disconnected();
+        }
+    }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--dump-procs") {
+        for (pid, name) in process_map() {
+            println!("{:>7}  {:?}", pid, name);
+        }
+        return;
+    }
+
+    let log_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.join("sshwatch.log")))
+        .unwrap_or_else(|| PathBuf::from("sshwatch.log"));
+
+    // Single instance: named mutex
+    unsafe {
+        let mutex_name = wide("Local\\SshWatch_SingleInstance");
+        let _mutex = winapi::um::synchapi::CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr());
+        if winapi::um::errhandlingapi::GetLastError() == 183 {
+            // ERROR_ALREADY_EXISTS
+            let title = wide("SshWatch");
+            let text = wide("SshWatch is already running (check the tray).");
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x40);
+            return;
+        }
+    }
+
+    // Audio: load saved volume and open the waveform-output device.
+    CURRENT_VOL.store(load_volume_percent(), Ordering::Relaxed);
+    unsafe {
+        let wfx = WaveFormatEx {
+            w_format_tag: 1, // PCM
+            n_channels: 1,
+            n_samples_per_sec: 44100,
+            n_avg_bytes_per_sec: 44100 * 2,
+            n_block_align: 2,
+            n_bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let mut hwo: isize = 0;
+        // 0x00020000 = SND_ASYNC; 0xFFFFFFFF = WAVE_MAPPER
+        let r = waveOutOpen(&mut hwo, 0xFFFFFFFF, &wfx, 0, 0, 0x00020000);
+        WAVE_OUT.store(if r == 0 { hwo } else { -1 }, Ordering::Relaxed);
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = wide(CLASS_NAME);
+        let mut wc: WNDCLASSW = mem::zeroed();
+        wc.lpfnWndProc = Some(wnd_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        RegisterClassW(&wc);
+
+        let title = wide("SshWatch");
+        let hwnd = CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPED,
+            0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null_mut());
+
+        // Tray icon
+        let mut nid: NOTIFYICONDATAW = mem::zeroed();
+        nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as UINT;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = LoadIconW(hinst, std::ptr::null()); // IDI_APPLICATION; replaced below if our icon loaded
+        let custom_icon = LoadIconW(hinst, 1 as *const u16); // resource ID 1 from winres
+        if !custom_icon.is_null() { nid.hIcon = custom_icon; }
+        let tip = wide("SshWatch - watching SSH connections");
+        for (i, &c) in tip.iter().enumerate().take(128) {
+            nid.szTip[i] = c;
+        }
+        Shell_NotifyIconW(NIM_ADD, &mut nid);
+
+        write_log(&log_path, "--- SshWatch starting (tray mode) ---");
+
+        // Baseline existing connections without alerting
+        let mut known: HashMap<String, String> = HashMap::new();
+        for c in ssh_connections() {
+            known.insert(c.key.clone(), c.remote.clone());
+        }
+        if !known.is_empty() {
+            write_log(&log_path, &format!("Baseline: {} existing connection(s) tracked.", known.len()));
+        }
+
+        let mut last = Instant::now() - Duration::from_secs(POLL_SECONDS);
+        let mut msg = mem::zeroed();
+        'running: loop {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT { break 'running; }
+                TranslateMessage(&mut msg);
+                DispatchMessageW(&mut msg);
+            }
+            if last.elapsed() >= Duration::from_secs(POLL_SECONDS) {
+                last = Instant::now();
+                check_connections(&mut known, &log_path);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        Shell_NotifyIconW(NIM_DELETE, &mut nid);
+        DestroyWindow(hwnd);
+        let hwo = WAVE_OUT.load(Ordering::Relaxed);
+        if hwo >= 0 {
+            waveOutClose(hwo);
+        }
+        write_log(&log_path, "--- SshWatch stopped ---");
+    }
+}

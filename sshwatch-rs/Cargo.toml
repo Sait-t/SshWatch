@@ -1,0 +1,17 @@
+[package]
+name = "sshwatch"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+notify-rust = "4"
+winapi = { version = "0.3", features = ["winuser", "shellapi", "libloaderapi", "errhandlingapi", "synchapi"] }
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1

@@ -1,0 +1,8 @@
+# Build artifacts
+target/
+
+# Runtime logs
+sshwatch.log
+*.log
+sshwatch.exe
+volume.cfg
