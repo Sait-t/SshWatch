@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use winapi::ctypes::c_void;
 use winapi::shared::minwindef::{UINT, WPARAM, LPARAM};
-use winapi::shared::windef::{HWND, POINT};
+use winapi::shared::windef::{HWND, HMENU, POINT};
 use winapi::um::libloaderapi::GetModuleHandleW;
 use winapi::um::shellapi::{
     NIM_ADD, NIM_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -29,10 +29,14 @@ fn wide(s: &str) -> Vec<u16> {
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_EXIT: usize = 1001;
-const ID_VOL_BASE: usize = 2000; // submenu item for volume v = ID_VOL_BASE + v/25
-static CURRENT_VOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(75);
-const VOL_MIN: usize = 25; // tray menu volume choices
-const VOL_MAX: usize = 100;
+const ID_VOLMENU: usize = 1002;   // tray menu item: open volume dialog
+const ID_VOL_DLG_TEST: usize = 201; // "Test sound" button in volume dialog
+const ID_VOL_DLG_DONE: usize = 202; // "Done" button in volume dialog
+const ID_VOL_DLG_LABEL: usize = 203; // "% currently set" label
+static CURRENT_VOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(50);
+static VOL_DLG_HWND: AtomicIsize = AtomicIsize::new(0);
+static VOL_TRK_HWND: AtomicIsize = AtomicIsize::new(0);
+static VOL_LBL_HWND: AtomicIsize = AtomicIsize::new(0);
 const CLASS_NAME: &str = "SshWatchTrayWindow";
 const ICON_ID: u32 = 1; // resource id from app.ico via build.rs (winres)
 
@@ -82,44 +86,12 @@ fn load_volume_percent() -> usize {
     cfg_path().and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|v| v.clamp(1, 100))
-        .unwrap_or(75)
+        .unwrap_or(50)
 }
 
 fn save_volume_percent(v: usize) {
     if let Some(p) = cfg_path() {
         let _ = std::fs::write(p, v.to_string());
-    }
-}
-
-/// Play a sine tone at the configured volume. Falls back to Beep() if waveOut is unavailable.
-fn play_tone(freq: u32, ms: u32) {
-    let vol = CURRENT_VOL.load(Ordering::Relaxed) as f64 / 100.0;
-    let h = WAVE_OUT.load(Ordering::Relaxed);
-    if h < 0 {
-        let _ = unsafe { Beep(freq, ms) };
-        return;
-    }
-    const SR: f64 = 44100.0;
-    let n = (SR * ms as f64 / 1000.0) as usize;
-    let mut buf: Vec<i16> = vec![0; n];
-    let fade = ((SR * 0.005) as usize).min(n / 2); // 5 ms click-free ramps
-    for (i, s) in buf.iter_mut().enumerate() {
-        let t = i as f64 / SR;
-        let env = if i < fade { i as f64 / fade as f64 }
-                  else if i > n - fade { (n - i) as f64 / fade as f64 }
-                  else { 1.0 };
-        *s = ((2.0 * std::f64::consts::PI * freq as f64 * t).sin()
-            * vol * env * i16::MAX as f64) as i16;
-    }
-    unsafe {
-        let mut hdr: WaveHdr = mem::zeroed();
-        hdr.lp_data = buf.as_mut_ptr() as *mut c_void;
-        hdr.dw_buffer_length = (buf.len() * 2) as u32;
-        if waveOutPrepareHeader(h, &mut hdr, mem::size_of::<WaveHdr>() as u32) != 0 { return; }
-        waveOutWrite(h, &mut hdr, mem::size_of::<WaveHdr>() as u32);
-        // tones are short; busy-wait for completion
-        while hdr.dw_flags & 0x1 == 0 { thread::sleep(Duration::from_millis(10)); }
-        waveOutUnprepareHeader(h, &mut hdr, mem::size_of::<WaveHdr>() as u32);
     }
 }
 
@@ -175,22 +147,130 @@ struct Conn {
     pid: u32,
 }
 
+// --- volume dialog: slider, live label, test-sound button ---
+// Trackbar common messages (not all exported by winapi)
+const TBM_RANGE: u32 = 1028; // WM_USER + 4
+const TBM_SETPOS: u32 = 1029; // WM_USER + 5
+const TBM_GETPOS: u32 = 1032; // WM_USER + 8
+
+fn makelparam(lo: i32, hi: i32) -> isize {
+    (lo as u32 as isize) | ((hi as u32 as isize) << 16)
+}
+
+fn vol_label_text(v: usize) -> Vec<u16> {
+    wide(&format!("Notification volume: {}%", v))
+}
+
+fn update_vol_label() {
+    let lbl = VOL_LBL_HWND.load(Ordering::Relaxed) as HWND;
+    if lbl != std::ptr::null_mut() {
+        let v = CURRENT_VOL.load(Ordering::Relaxed);
+        let t = vol_label_text(v);
+        unsafe { SetWindowTextW(lbl, t.as_ptr()); }
+    }
+}
+
+unsafe extern "system" fn vol_dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    match msg {
+        WM_HSCROLL => {
+            let trk = VOL_TRK_HWND.load(Ordering::Relaxed) as HWND;
+            let pos = SendMessageW(trk, TBM_GETPOS, 0, 0) as usize;
+            CURRENT_VOL.store(pos, Ordering::Relaxed);
+            update_vol_label();
+            if wp as u32 == 6 { // SB_ENDSCROLL
+                save_volume_percent(pos);
+            }
+        }
+        WM_COMMAND => {
+            match wp as usize {
+                ID_VOL_DLG_TEST => play_connected(),
+                ID_VOL_DLG_DONE => { DestroyWindow(hwnd); return 0; }
+                _ => {}
+            }
+        }
+        WM_CLOSE => {
+            save_volume_percent(CURRENT_VOL.load(Ordering::Relaxed));
+            VOL_DLG_HWND.store(0, Ordering::Relaxed);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_DESTROY => {
+            VOL_DLG_HWND.store(0, Ordering::Relaxed);
+            VOL_TRK_HWND.store(0, Ordering::Relaxed);
+            VOL_LBL_HWND.store(0, Ordering::Relaxed);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+fn open_volume_dialog(_main_hwnd: HWND) {
+    // Already open? Just focus it.
+    let existing = VOL_DLG_HWND.load(Ordering::Relaxed) as HWND;
+    if existing != std::ptr::null_mut() {
+        unsafe {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+    unsafe {
+        let class_name = wide("SshWatchVolumeDlg");
+        let mut wc: WNDCLASSW = mem::zeroed();
+        wc.lpfnWndProc = Some(vol_dlg_proc);
+        wc.hInstance = GetModuleHandleW(std::ptr::null());
+        wc.hbrBackground = 16 as _; // (COLOR_BTNFACE + 1) as HBRUSH
+        wc.lpszClassName = class_name.as_ptr();
+        RegisterClassW(&wc);
+
+        let title = wide("SshWatch - Volume");
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let hwnd = CreateWindowExW(
+            0, class_name.as_ptr(), title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT, CW_USEDEFAULT, 340, 180,
+            std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null_mut(),
+        );
+        if hwnd == std::ptr::null_mut() { return; }
+        VOL_DLG_HWND.store(hwnd as isize, Ordering::Relaxed);
+
+        let v = CURRENT_VOL.load(Ordering::Relaxed);
+        let lbl_text = vol_label_text(v);
+        let label = CreateWindowExW(0, wide("STATIC").as_ptr(), lbl_text.as_ptr(),
+            WS_CHILD | WS_VISIBLE, 15, 15, 300, 22,
+            hwnd, (ID_VOL_DLG_LABEL as HMENU), hinst, std::ptr::null_mut());
+        VOL_LBL_HWND.store(label as isize, Ordering::Relaxed);
+
+        let trk = CreateWindowExW(0, wide("msctls_trackbar32").as_ptr(), std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | 0x1 /*TBS_AUTOTICKS*/, 15, 45, 300, 40,
+            hwnd, (2 as HMENU), hinst, std::ptr::null_mut());
+        VOL_TRK_HWND.store(trk as isize, Ordering::Relaxed);
+        SendMessageW(trk, TBM_RANGE, 0, makelparam(5, 100));
+        SendMessageW(trk, TBM_SETPOS, 1, v as isize);
+
+        let test_w = wide("Test sound");
+        CreateWindowExW(0, wide("BUTTON").as_ptr(), test_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | 0x0 /*BS_PUSHBUTTON*/, 15, 95, 145, 30,
+            hwnd, (ID_VOL_DLG_TEST as HMENU), hinst, std::ptr::null_mut());
+        let done_w = wide("Done");
+        CreateWindowExW(0, wide("BUTTON").as_ptr(), done_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | 0x0, 170, 95, 145, 30,
+            hwnd, (ID_VOL_DLG_DONE as HMENU), hinst, std::ptr::null_mut());
+
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
         WM_TRAYICON => match lp as u32 {
             WM_LBUTTONDBLCLK => PostQuitMessage(0),
             WM_RBUTTONUP => {
                 let menu = CreatePopupMenu();
-                // Volume submenu
-                let sub = CreatePopupMenu();
-                let vol = CURRENT_VOL.load(Ordering::Relaxed);
-                for v in [25usize, 50, 75, 100] {
-                    let label = if v == vol { format!("{}%  (current)", v) } else { format!("{}%", v) };
-                    let w = wide(&label);
-                    AppendMenuW(sub, MF_STRING, ID_VOL_BASE + v / 25, w.as_ptr());
-                }
-                let vol_text = wide("Volume");
-                AppendMenuW(menu, 0x00000008 /*MF_POPUP*/, sub as usize, vol_text.as_ptr());
+                let vol_text = wide("Volume...");
+                AppendMenuW(menu, MF_STRING, ID_VOLMENU, vol_text.as_ptr());
                 AppendMenuW(menu, 0x00000800 /*MF_SEPARATOR*/, 0, std::ptr::null());
                 let text = wide("Exit SshWatch");
                 AppendMenuW(menu, MF_STRING, ID_EXIT, text.as_ptr());
@@ -206,11 +286,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
         WM_COMMAND => {
             if wp == ID_EXIT {
                 PostQuitMessage(0);
-            } else if wp >= ID_VOL_BASE {
-                let v = (wp - ID_VOL_BASE) * 25;
-                CURRENT_VOL.store(v, Ordering::Relaxed);
-                save_volume_percent(v);
-                play_tone(1000, 150); // audible confirmation at the new level
+            } else if wp == ID_VOLMENU {
+                open_volume_dialog(hwnd);
             }
         }
         WM_DESTROY => PostQuitMessage(0),
@@ -348,20 +425,59 @@ fn ssh_connections() -> Vec<Conn> {
     out
 }
 
-fn play_connected() {
-    for tone in [500u32, 700, 900, 1100, 1300, 1500, 1700, 1900] {
-        play_tone(tone, 140);
-        thread::sleep(Duration::from_millis(30));
+/// Soft multi-note chime: one continuous buffer, gentle fades, warm tone
+/// (fundamental plus a quiet octave). Notes are (frequency_hz, seconds).
+fn play_chime(notes: &[(u32, f64)], amp: f64) {
+    let vol = CURRENT_VOL.load(Ordering::Relaxed) as f64 / 100.0 * amp;
+    const SR: f64 = 44100.0;
+    let fade = (SR * 0.025) as usize; // 25 ms ramps - no clicks
+    let total: usize = notes.iter().map(|n| (SR * n.1) as usize).sum();
+    if total == 0 { return; }
+    let mut buf: Vec<i16> = vec![0; total];
+    let mut off = 0usize;
+    for &(freq, secs) in notes {
+        let n = (SR * secs) as usize;
+        let atk = fade.min(n / 4);
+        let rel = fade.min(n / 4);
+        for j in 0..n {
+            if off + j >= buf.len() { break; }
+            let env = if j < atk { j as f64 / atk as f64 }
+                      else if j > n - rel { (n - j) as f64 / rel as f64 }
+                      else { 1.0 };
+            let t = j as f64 / SR;
+            let s = ((2.0 * std::f64::consts::PI * freq as f64 * t).sin()
+                   + 0.25 * (4.0 * std::f64::consts::PI * freq as f64 * t).sin()) / 1.25;
+            buf[off + j] = (s * env * vol * i16::MAX as f64) as i16;
+        }
+        off += n;
     }
-    play_tone(2000, 400);
+    let h = WAVE_OUT.load(Ordering::Relaxed);
+    if h < 0 {
+        // Fallback: short beep at the first note's frequency
+        if let Some(&(f, _)) = notes.first() {
+            let _ = unsafe { Beep(f, 200) };
+        }
+        return;
+    }
+    unsafe {
+        let mut hdr: WaveHdr = mem::zeroed();
+        hdr.lp_data = buf.as_mut_ptr() as *mut c_void;
+        hdr.dw_buffer_length = (buf.len() * 2) as u32;
+        if waveOutPrepareHeader(h, &mut hdr, mem::size_of::<WaveHdr>() as u32) != 0 { return; }
+        waveOutWrite(h, &mut hdr, mem::size_of::<WaveHdr>() as u32);
+        while hdr.dw_flags & 0x1 == 0 { thread::sleep(Duration::from_millis(10)); }
+        waveOutUnprepareHeader(h, &mut hdr, mem::size_of::<WaveHdr>() as u32);
+    }
+}
+
+fn play_connected() {
+    // gentle rising two-note chime (E5 -> A5)
+    play_chime(&[(659, 0.14), (880, 0.28)], 0.4);
 }
 
 fn play_disconnected() {
-    for tone in [1700u32, 1400, 1100, 850, 650, 500, 400] {
-        play_tone(tone, 160);
-        thread::sleep(Duration::from_millis(40));
-    }
-    play_tone(300, 500);
+    // gentle falling two-note chime (D5 -> G4)
+    play_chime(&[(587, 0.14), (392, 0.28)], 0.4);
 }
 
 fn show_toast(title: &str, body: &str) {
@@ -460,7 +576,7 @@ fn main() {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = LoadIconW(hinst, std::ptr::null()); // IDI_APPLICATION; replaced below if our icon loaded
+        nid.hIcon = LoadIconW(hinst, std::ptr::null_mut()); // IDI_APPLICATION; replaced below if our icon loaded
         let custom_icon = LoadIconW(hinst, 1 as *const u16); // resource ID 1 from winres
         if !custom_icon.is_null() { nid.hIcon = custom_icon; }
         let tip = wide("SshWatch - watching SSH connections");
